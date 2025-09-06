@@ -24,3 +24,8 @@ Thumbs.db
 .env
 temp_uploads/
 data/
+
+.env
+.streamlit/secrets.toml
+secrets.backup.toml
+
