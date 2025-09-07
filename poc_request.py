@@ -19,6 +19,13 @@ st.set_page_config(
     layout="centered",
 )
 
+# (Optionnel) petit debug pour vérifier les secrets en cloud/local
+if st.sidebar.toggle("🔧 Debug secrets (dev)", value=False):
+    st.sidebar.subheader("SECRETS KEYS")
+    st.sidebar.json(list(st.secrets.keys()))
+    st.sidebar.subheader("[mail] or [smtp]")
+    st.sidebar.json(st.secrets.get("mail", st.secrets.get("smtp", {})))
+
 
 # ----------------------
 # Constantes / dossiers
@@ -27,11 +34,6 @@ DATA_DIR = "data"
 REQ_DIR = os.path.join(DATA_DIR, "poc_requests")
 os.makedirs(REQ_DIR, exist_ok=True)
 
-FREE_DOMAINS = {
-    "gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com",
-    "icloud.com", "wanadoo.fr", "orange.fr", "free.fr", "laposte.net",
-    "sfr.fr", "proton.me", "protonmail.com"
-}
 
 # ----------------------
 # Utils
@@ -40,41 +42,60 @@ def slug(s: str) -> str:
     s = re.sub(r"[^A-Za-z0-9._-]+", "-", (s or "").strip())
     return re.sub(r"-+", "-", s).strip("-").lower() or "x"
 
-def valid_work_email(email: str) -> bool:
-    m = re.match(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$", email or "")
-    if not m:
-        return False
-    domain = email.split("@")[-1].lower()
-    return domain not in FREE_DOMAINS
+
+def valid_email(addr: str) -> bool:
+    """Accepte tout email bien formé (on ne restreint plus aux domaines 'pro')."""
+    return bool(re.match(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$", (addr or "").strip()))
+
+
+def _lower_keys(d: dict) -> dict:
+    """Renvoie une copie du dict avec clés en minuscules (utile pour TOML)."""
+    return {str(k).lower(): v for k, v in (d or {}).items()}
+
 
 def _mail_conf():
     """
-    Récupère la conf SMTP depuis [mail] en gérant MAJ/min (compat).
-    Exige un mot de passe d'app Gmail (sans espaces).
+    Récupère la conf SMTP depuis [mail] ou [smtp] dans secrets.
+    Clés acceptées (insensibles à la casse) :
+      - SMTP_HOST / host
+      - SMTP_PORT / port
+      - SMTP_USER / user
+      - SMTP_PASS / password      <-- mettez le mot de passe d’app **sans espaces**
+      - SMTP_TLS  / tls  (bool)
+      - FROM_NAME, FROM_EMAIL, from (ou from="Nom <email>")
+      - POC_ADMIN_EMAIL / internal_to
     """
-    mail = st.secrets.get("mail", {})
-    host = mail.get("SMTP_HOST") or mail.get("host")
-    port = int(mail.get("SMTP_PORT") or mail.get("port") or 587)
-    user = mail.get("SMTP_USER") or mail.get("user")
-    pwd  = mail.get("SMTP_PASS") or mail.get("password")  # <- sans espaces
-    tls  = mail.get("SMTP_TLS")
-    if tls is None:
-        tls = mail.get("tls", True)
+    raw = st.secrets.get("mail", st.secrets.get("smtp", {}))
+    smtp = _lower_keys(dict(raw))
 
-    # expéditeur : "from" ou (FROM_NAME + FROM_EMAIL)
-    from_name  = mail.get("FROM_NAME", "Équipe Everboarding")
-    from_email = mail.get("FROM_EMAIL") or user
-    sender = mail.get("from") or f"{from_name} <{from_email}>"
+    host = smtp.get("smtp_host") or smtp.get("host")
+    port = int(smtp.get("smtp_port") or smtp.get("port") or 587)
+    user = smtp.get("smtp_user") or smtp.get("user")
+    pwd  = smtp.get("smtp_pass") or smtp.get("password")  # <— **sans espaces**
+    tls  = smtp.get("smtp_tls")
+    if tls is None:
+        tls = smtp.get("tls", True)
+
+    from_name  = smtp.get("from_name", "Équipe Everboarding")
+    from_email = smtp.get("from_email") or user
+    sender     = smtp.get("from") or f"{from_name} <{from_email}>"
 
     internal_to = (
-        mail.get("POC_ADMIN_EMAIL") or
-        mail.get("internal_to") or
-        from_email
+        smtp.get("poc_admin_email")
+        or smtp.get("internal_to")
+        or from_email
     )
+
     return {
-        "host": host, "port": port, "user": user, "pwd": pwd,
-        "tls": bool(tls), "sender": sender, "internal_to": internal_to
+        "host": host,
+        "port": port,
+        "user": user,
+        "pwd": pwd,
+        "tls": bool(tls),
+        "sender": sender,
+        "internal_to": internal_to,
     }
+
 
 def send_mail(subject: str, body_html: str, to: str,
               attachments: Optional[list] = None,
@@ -112,6 +133,7 @@ def send_mail(subject: str, body_html: str, to: str,
         st.error(f"Erreur SMTP : {e}")
         return False
 
+
 # ----------------------
 # UI
 # ----------------------
@@ -128,7 +150,7 @@ with st.form("poc_form", clear_on_submit=False):
         name = st.text_input("Prénom & Nom*", placeholder="Votre nom")
         role = st.text_input("Fonction", placeholder="Ex : Responsable Formation")
     with col2:
-        email = st.text_input("E-mail professionnel*", placeholder="prenom.nom@entreprise.fr")
+        email = st.text_input("E-mail*", placeholder="prenom.nom@exemple.com")
         phone = st.text_input("Téléphone (optionnel)")
 
     training_title = st.text_input("Intitulé de la formation (ou thème clé)*", placeholder="Ex : Management Essentials")
@@ -146,8 +168,9 @@ with st.form("poc_form", clear_on_submit=False):
 # Traitement
 # ----------------------
 if submitted:
-    if not (company and name and training_title and valid_work_email(email) and agree and (ppt or (pasted or "").strip())):
-        st.error("Merci de remplir les champs requis (email **pro**, contenu **PPTX ou texte**).")
+    content_ok = bool(ppt) or bool((pasted or "").strip())
+    if not (company and name and training_title and valid_email(email) and agree and content_ok):
+        st.error("Merci de remplir les champs requis (email valide, contenu **PPTX ou texte**).")
         st.stop()
 
     ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
@@ -228,7 +251,7 @@ if submitted:
 
     st.success(f"✅ Demande envoyée ! Référence : **{rid}**")
     st.info("Vous recevrez un email de confirmation. Nous revenons vers vous sous 24h.")
-    # adapte l’URL si ton admin tourne sur un autre port
+    st.caption("Si vous exécutez en local, ajustez l’URL ci-dessous vers votre admin.")
     st.link_button("Ouvrir l’admin des demandes", "http://localhost:8513")
 
 
